@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Symbolic fork
+
+- `MarkdownSplitter` has a new `Sentence` semantic level between inline elements and blocks. A chunk now ends at a sentence boundary when the sentence fits, and goes below a sentence only when the sentence does not fit.
+- Consecutive text events of one text node are one inline section. A smart quote, an entity or an escape no longer splits a word ("isn" | "'" | "t").
+- The first sentence of a list item, task, block quote or footnote definition keeps its marker.
+
 ## [0.33.6](https://github.com/benbrandt/text-splitter/compare/v0.33.5...v0.33.6) - 2026-11-22
 
 ### Added
