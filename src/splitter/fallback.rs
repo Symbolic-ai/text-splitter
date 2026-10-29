@@ -44,6 +44,9 @@ impl SentenceProbe {
         let suffix = &text[offset..];
         if self.range.contains(&offset)
             && can_drop_sentence_prefix(&text[self.range.start..offset], suffix.chars().next()?)
+            // What is left can be a bare list marker, which a fresh
+            // segmentation joins to the sentence after it.
+            && !is_list_marker(&text[offset..self.range.end])
         {
             // Only the newly discarded prefix needs checking on the next probe.
             self.range.start = offset;
@@ -217,12 +220,35 @@ impl FallbackLevel {
                 .segment_str(text)
                 .tuple_windows()
                 .map(|(i, j)| (i, &text[i..j])),
+            // A list marker ("1. ", "2) ") ends a Unicode sentence when the
+            // next word starts with a capital letter. It is not a sentence:
+            // it stays with the words after it.
             Self::Sentence => SENTENCE_SEGMENTER
                 .segment_str(text)
                 .tuple_windows()
-                .map(|(i, j)| (i, &text[i..j])),
+                .map(|(i, j)| (i, &text[i..j]))
+                .coalesce(|(i, a), (j, b)| {
+                    if is_list_marker(a) {
+                        Ok((i, &text[i..j + b.len()]))
+                    } else {
+                        Err(((i, a), (j, b)))
+                    }
+                }),
         }
     }
+}
+
+/// True for a section that holds only an ordered list marker: one to nine
+/// digits, then `.` or `)`.
+fn is_list_marker(section: &str) -> bool {
+    let Some(label) = section
+        .trim()
+        .strip_suffix('.')
+        .or_else(|| section.trim().strip_suffix(')'))
+    else {
+        return false;
+    };
+    (1..=9).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -247,6 +273,61 @@ mod tests {
             );
         }
         assert_eq!(scanned, 1);
+    }
+
+    #[test]
+    fn list_marker_is_not_a_sentence() {
+        for (text, expected) in [
+            (
+                "1. Actual numbers don't matter.",
+                vec!["1. Actual numbers don't matter."],
+            ),
+            (
+                "12) First item. 3. Second item.",
+                vec!["12) First item. ", "3. Second item."],
+            ),
+            ("E. M. Forster.", vec!["E. ", "M. ", "Forster."]),
+            (
+                "It ends at 1. Then more.",
+                vec!["It ends at 1. ", "Then more."],
+            ),
+            ("1. ", vec!["1. "]),
+        ] {
+            let sections = FallbackLevel::Sentence
+                .sections(text)
+                .map(|(_, section)| section)
+                .collect::<Vec<_>>();
+            assert_eq!(expected, sections, "{text}");
+        }
+    }
+
+    /// The probe reuses a sentence end only where a fresh segmentation would
+    /// end there too, including the rule that joins a list marker to the
+    /// sentence after it.
+    #[test]
+    fn sentence_probes_match_fresh_sections_around_list_markers() {
+        for text in [
+            "abc 1. Next item. 2) Other item.",
+            "Intro. 1. Next item. 12) Other. E. M. Forster.",
+            "It ends at 1. Then more.",
+        ] {
+            let offsets = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect::<Vec<_>>();
+            for (i, &from) in offsets.iter().enumerate() {
+                for &at in &offsets[i..] {
+                    let mut probe = SentenceProbe::default();
+                    let _ = probe.first(text, from);
+                    let expected = FallbackLevel::Sentence
+                        .sections(&text[at..])
+                        .next()
+                        .map(|(_, section)| section);
+                    assert_eq!(probe.first(text, at), expected, "{text:?}: {from} → {at}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -329,6 +410,7 @@ mod tests {
     fn a_section_found_within_a_window_is_a_prefix_of_the_whole_section() {
         let texts = [
             "Short sentence one. Another sentence follows here. And a third.",
+            "1. Short sentence one. Another sentence follows here. 2. And a third.",
             "U.S. Senate. Rep. Smith said: \"Yes.\" then left. Next one here.",
             "東京都は日本の首都である。人口は約千四百万人だ！多くの企業がある？",
             "&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,",
