@@ -8,6 +8,32 @@
 - **Rust Crate**: [text-splitter](https://crates.io/crates/text-splitter)
 - **Python Bindings**: [semantic-text-splitter](https://pypi.org/project/semantic-text-splitter/) (unfortunately couldn't acquire the same package name)
 
+## Symbolic fork
+
+This is Symbolic's fork of [benbrandt/text-splitter](https://github.com/benbrandt/text-splitter). Symbolic's `cortex_text` crate, the Rust NIF behind `Cortex.Text`, uses `MarkdownSplitter` to cut documents into chunks under a token budget. It pins a commit of this fork by `rev`. Symbolic's own guide is `docs/text_splitting/text_splitter_fork.md` in the Symbolic repository.
+
+The branch `symbolic/v0.33.6` is upstream's `v0.33.6` tag plus these five commits and a last one that adds this section:
+
+| Commit | What it does for Symbolic |
+| --- | --- |
+| Bound fallback segmentation to a window at a fixed capacity | A run with no sentence, word or grapheme cluster boundary (a run of punctuation, a long run of accented or Cyrillic letters, a letter with thousands of combining marks) was segmented to its end for every chunk. A 1 MB run at 300 tokens took 1–2.4 s and now takes about 0.1 s. |
+| Markdown: end a chunk at a sentence when the sentence fits | Adds a `Sentence` level to `MarkdownSplitter`, between inline elements and blocks, and stops a smart quote or an entity from splitting a word ("isn'" + "t"). |
+| Markdown sentences: keep inline spans and markers whole | A chunk does not cut a link label, an image's alt text or an emphasis span, and a list, task, quote or footnote marker stays with its first sentence. |
+| Keep a list marker and a word part in one chunk | "1. " is not a sentence of its own, and a word that touches inline markup ("`foo`s") is not cut. |
+| Keep a link or an image out of a joined word | A word joined to a link never puts the URL inside a section the word fallback can cut. |
+
+The fork's own tests are `tests/long_runs.rs`, `tests/markdown_sentences.rs` and the unit tests in `src/splitter/fallback.rs` and `src/splitter/markdown.rs`. The fork's lock resolves the newest compatible ICU, so its tests can run a newer `icu_segmenter` than `cortex_text`'s lock ships. The Python bindings are left as upstream's: Symbolic does not use them.
+
+Dropped when the fork moved from 0.28.0 (rev `e46a8c0`) to 0.33.6:
+
+- **BPE tokenizer support** (the `bpe` feature and its `bpe-openai` sizer). `cortex_text` sizes chunks with its own counter around `bpe-openai`, so it never used the fork's sizer.
+- **The old quadratic fix** (`98fedf3`). Upstream's own boundary probe (`da32637`, v0.32.0) now covers the semantic levels it fixed. The first commit above carries over its fallback-level window.
+- **The ranged-capacity guard.** `cortex_text` always uses a fixed capacity.
+
+To update the fork, branch `symbolic/vX.Y.Z` from the new upstream tag, cherry-pick the five commits, and run `cargo test -p text-splitter --all-features`. Then follow the Symbolic guide to point `cortex_text` at the new commit and compare its chunks before and after.
+
+The fork can go away when upstream has the window and the Markdown `Sentence` level, or equivalents, or when Symbolic stops using `MarkdownSplitter`.
+
 Large language models (LLMs) can be used for many tasks, but often have a limited context size that can be smaller than documents you might want to use. To use documents of larger length, you often have to split your text into chunks to fit within this context size.
 
 This crate provides methods for splitting longer pieces of text into smaller chunks, aiming to maximize a desired chunk size, but still splitting at semantically sensible boundaries whenever possible.
