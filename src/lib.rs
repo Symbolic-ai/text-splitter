@@ -11,6 +11,6 @@ pub use chunk_size::{
 };
 #[cfg(feature = "markdown")]
 pub use splitter::MarkdownSplitter;
-pub use splitter::{ChunkCharIndex, TextSplitter};
+pub use splitter::{ChunkCharIndex, SentenceSegmenter, TextSplitter};
 #[cfg(feature = "code")]
 pub use splitter::{CodeSplitter, CodeSplitterError};

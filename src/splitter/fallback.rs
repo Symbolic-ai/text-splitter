@@ -1,11 +1,16 @@
-use std::{iter::Peekable, ops::Range, sync::LazyLock};
+use std::{
+    iter::Peekable,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 use auto_enums::auto_enum;
 use icu_properties::{props::SentenceBreak, CodePointMapData};
 use icu_segmenter::{
     options::{SentenceBreakInvariantOptions, WordBreakInvariantOptions},
-    GraphemeClusterSegmenter, GraphemeClusterSegmenterBorrowed, SentenceSegmenter,
-    SentenceSegmenterBorrowed, WordSegmenter, WordSegmenterBorrowed,
+    GraphemeClusterSegmenter, GraphemeClusterSegmenterBorrowed,
+    SentenceSegmenter as IcuSentenceSegmenter, SentenceSegmenterBorrowed, WordSegmenter,
+    WordSegmenterBorrowed,
 };
 use itertools::Itertools;
 use strum::EnumIter;
@@ -15,7 +20,86 @@ pub const GRAPHEME_SEGMENTER: GraphemeClusterSegmenterBorrowed<'static> =
 static WORD_SEGMENTER: LazyLock<WordSegmenterBorrowed<'static>> =
     LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
 static SENTENCE_SEGMENTER: LazyLock<SentenceSegmenterBorrowed<'static>> =
-    LazyLock::new(|| SentenceSegmenter::new(SentenceBreakInvariantOptions::default()));
+    LazyLock::new(|| IcuSentenceSegmenter::new(SentenceBreakInvariantOptions::default()));
+
+/// Sentence boundaries for one piece of text, as byte offsets.
+///
+/// Offsets past the end, or not on a character boundary, are ignored. A missing
+/// `0` or `text.len()` is filled in, so the ranges cover the text.
+pub trait SentenceSegmenter: Send + Sync {
+    /// Byte offsets where sentences break in `text`.
+    fn boundaries(&self, text: &str) -> Vec<usize>;
+
+    /// Whether a sentence end found for a longer prefix is still the end after
+    /// the probe drops a prefix that cannot change a Unicode sentence break.
+    ///
+    /// The root ICU segmenter has that property, so the probe reuses the end.
+    /// A replaced segmenter may not. A quote or a list marker later in the
+    /// suffix can move the end, so the probe segments the suffix again.
+    fn keeps_cached_end(&self) -> bool {
+        false
+    }
+}
+
+/// Unicode sentence boundaries with no locale. This is the default.
+#[derive(Debug)]
+pub struct IcuSentences;
+
+/// The default segmenter, shared by splitters that do not replace it.
+pub static ICU_SENTENCES: IcuSentences = IcuSentences;
+
+impl SentenceSegmenter for IcuSentences {
+    fn boundaries(&self, text: &str) -> Vec<usize> {
+        SENTENCE_SEGMENTER.segment_str(text).collect()
+    }
+
+    fn keeps_cached_end(&self) -> bool {
+        true
+    }
+}
+
+/// A [`SentenceSegmenter`] owned by a splitter.
+#[derive(Clone)]
+pub struct SharedSentences(Arc<dyn SentenceSegmenter>);
+
+impl std::fmt::Debug for SharedSentences {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SharedSentences")
+    }
+}
+
+impl Default for SharedSentences {
+    fn default() -> Self {
+        Self(Arc::new(IcuSentences))
+    }
+}
+
+impl SharedSentences {
+    pub fn custom(segmenter: impl SentenceSegmenter + 'static) -> Self {
+        Self(Arc::new(segmenter))
+    }
+
+    pub fn as_ref(&self) -> &dyn SentenceSegmenter {
+        self.0.as_ref()
+    }
+}
+
+fn sentence_breakpoints(text: &str, sentences: &dyn SentenceSegmenter) -> Vec<usize> {
+    let mut points: Vec<usize> = sentences
+        .boundaries(text)
+        .into_iter()
+        .filter(|offset| *offset <= text.len() && text.is_char_boundary(*offset))
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    if points.first() != Some(&0) {
+        points.insert(0, 0);
+    }
+    if points.last() != Some(&text.len()) {
+        points.push(text.len());
+    }
+    points
+}
 
 /// The first sentence of the last suffix probed, in absolute byte offsets.
 #[derive(Debug, Default)]
@@ -35,14 +119,29 @@ impl SentenceProbe {
     /// punctuation) would otherwise be segmented to its end for every chunk.
     /// Returns `true` with a prefix of the first sentence when the sentence
     /// reaches the window. A prefix is not cached.
+    ///
+    /// Tests call this with the default segmenter. Production passes its own
+    /// through [`Self::first_within_with`].
+    #[cfg(test)]
     pub(super) fn first_within<'text>(
         &mut self,
         text: &'text str,
         offset: usize,
         window: usize,
     ) -> Option<(&'text str, bool)> {
+        self.first_within_with(text, offset, window, &ICU_SENTENCES)
+    }
+
+    pub(super) fn first_within_with<'text>(
+        &mut self,
+        text: &'text str,
+        offset: usize,
+        window: usize,
+        sentences: &dyn SentenceSegmenter,
+    ) -> Option<(&'text str, bool)> {
         let suffix = &text[offset..];
-        if self.range.contains(&offset)
+        if sentences.keeps_cached_end()
+            && self.range.contains(&offset)
             && can_drop_sentence_prefix(&text[self.range.start..offset], suffix.chars().next()?)
             // What is left can be a bare list marker, which a fresh
             // segmentation joins to the sentence after it.
@@ -52,7 +151,8 @@ impl SentenceProbe {
             self.range.start = offset;
             return Some((&text[self.range.clone()], false));
         }
-        let (sentence, truncated) = FallbackLevel::Sentence.first_section_within(suffix, window)?;
+        let (sentence, truncated) =
+            FallbackLevel::Sentence.first_section_within_with(suffix, window, sentences)?;
         if !truncated {
             self.range = offset..offset + sentence.len();
         }
@@ -178,9 +278,18 @@ impl FallbackLevel {
     /// only add boundaries (the rules that suppress a break look ahead), so the
     /// first boundary in the cut text is at or before the real one.
     pub fn first_section_within(self, text: &str, window: usize) -> Option<(&str, bool)> {
+        self.first_section_within_with(text, window, &ICU_SENTENCES)
+    }
+
+    pub fn first_section_within_with<'text>(
+        self,
+        text: &'text str,
+        window: usize,
+        sentences: &dyn SentenceSegmenter,
+    ) -> Option<(&'text str, bool)> {
         if window >= text.len() {
             return self
-                .sections(text)
+                .sections_with(text, sentences)
                 .next()
                 .map(|(_, section)| (section, false));
         }
@@ -190,21 +299,29 @@ impl FallbackLevel {
             end += 1;
         }
 
-        match self.sections(&text[..end]).next() {
+        match self.sections_with(&text[..end], sentences).next() {
             // A boundary near the cut may disappear with more context.
             Some((_, section)) if section.len() >= end / 2 => Some((section, true)),
             // A boundary well before the cut: confirm it on the whole text,
             // which only has to segment up to it.
             Some((_, section)) if section.len() < end => self
-                .sections(text)
+                .sections_with(text, sentences)
                 .next()
                 .map(|(_, section)| (section, false)),
             _ => Some((&text[..end], true)),
         }
     }
 
-    #[auto_enum(Iterator)]
     pub fn sections(self, text: &str) -> impl Iterator<Item = (usize, &str)> {
+        self.sections_with(text, &ICU_SENTENCES)
+    }
+
+    #[auto_enum(Iterator)]
+    pub fn sections_with<'text>(
+        self,
+        text: &'text str,
+        sentences: &dyn SentenceSegmenter,
+    ) -> impl Iterator<Item = (usize, &'text str)> + use<'text> {
         match self {
             Self::Char => text.char_indices().map(move |(i, c)| {
                 (
@@ -222,18 +339,22 @@ impl FallbackLevel {
                 .map(|(i, j)| (i, &text[i..j])),
             // A list marker ("1. ", "2) ") ends a Unicode sentence when the
             // next word starts with a capital letter. It is not a sentence:
-            // it stays with the words after it.
-            Self::Sentence => SENTENCE_SEGMENTER
-                .segment_str(text)
-                .tuple_windows()
-                .map(|(i, j)| (i, &text[i..j]))
-                .coalesce(|(i, a), (j, b)| {
-                    if is_list_marker(a) {
-                        Ok((i, &text[i..j + b.len()]))
-                    } else {
-                        Err(((i, a), (j, b)))
-                    }
-                }),
+            // it stays with the words after it. The marker rule runs on the
+            // caller's boundaries, so a replaced segmenter keeps the same join.
+            Self::Sentence => {
+                let points = sentence_breakpoints(text, sentences);
+                points
+                    .into_iter()
+                    .tuple_windows()
+                    .map(|(i, j)| (i, &text[i..j]))
+                    .coalesce(|(i, a), (j, b)| {
+                        if is_list_marker(a) {
+                            Ok((i, &text[i..j + b.len()]))
+                        } else {
+                            Err(((i, a), (j, b)))
+                        }
+                    })
+            }
         }
     }
 }
@@ -328,6 +449,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Breaks ten bytes from the start of the text it is given, so a cached
+    /// end from a longer prefix is not the end of the suffix.
+    struct PrefixRelative;
+
+    impl SentenceSegmenter for PrefixRelative {
+        fn boundaries(&self, text: &str) -> Vec<usize> {
+            let end = 10.min(text.len());
+            let mut points = vec![0];
+            if end != 0 {
+                points.push(end);
+            }
+            if points.last() != Some(&text.len()) {
+                points.push(text.len());
+            }
+            points
+        }
+    }
+
+    #[test]
+    fn a_replaced_segmenter_probe_uses_the_suffix_break() {
+        let text = "abcdefghijKLMNOPQRST";
+        let segmenter = PrefixRelative;
+        let mut probe = SentenceProbe::default();
+        assert_eq!(
+            probe
+                .first_within_with(text, 0, usize::MAX, &segmenter)
+                .map(|(sentence, _)| sentence),
+            Some(&text[..10])
+        );
+        assert_eq!(
+            probe
+                .first_within_with(text, 4, usize::MAX, &segmenter)
+                .map(|(sentence, _)| sentence),
+            Some(&text[4..14])
+        );
     }
 
     #[test]

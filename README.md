@@ -22,6 +22,8 @@ The branch `symbolic/v0.33.6` is upstream's `v0.33.6` tag plus these five commit
 | Keep a list marker and a word part in one chunk | "1. " is not a sentence of its own, and a word that touches inline markup ("`foo`s") is not cut. |
 | Keep a link or an image out of a joined word | A word joined to a link never puts the URL inside a section the word fallback can cut. |
 
+`MarkdownSplitter::with_sentences` and `TextSplitter::with_sentences` replace the sentence segmenter. The default stays Unicode sentence boundaries with no locale. Markdown prose and the plain-text fallback both use the replacement, including the list-marker join.
+
 The fork's own tests are `tests/long_runs.rs`, `tests/markdown_sentences.rs` and the unit tests in `src/splitter/fallback.rs` and `src/splitter/markdown.rs`. The fork's lock resolves the newest compatible ICU, so its tests can run a newer `icu_segmenter` than `cortex_text`'s lock ships. The Python bindings are left as upstream's: Symbolic does not use them.
 
 Dropped when the fork moved from 0.28.0 (rev `e46a8c0`) to 0.33.6:

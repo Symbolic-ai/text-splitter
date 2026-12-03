@@ -11,7 +11,10 @@ use itertools::Itertools;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::{
-    splitter::{fallback::FallbackLevel, SemanticLevel, Splitter},
+    splitter::{
+        fallback::{FallbackLevel, SentenceSegmenter, SharedSentences},
+        SemanticLevel, Splitter,
+    },
     trim::Trim,
     ChunkConfig, ChunkSizer, TryChunkSizer,
 };
@@ -29,6 +32,8 @@ where
 {
     /// Method of determining chunk sizes.
     chunk_config: ChunkConfig<Sizer>,
+    /// Sentence boundaries for prose and for the plain-text fallback.
+    sentences: SharedSentences,
 }
 
 impl<Sizer> MarkdownSplitter<Sizer>
@@ -47,7 +52,34 @@ where
     pub fn new(chunk_config: impl Into<ChunkConfig<Sizer>>) -> Self {
         Self {
             chunk_config: chunk_config.into(),
+            sentences: SharedSentences::default(),
         }
+    }
+
+    /// Replace the sentence segmenter. The default is Unicode sentence
+    /// boundaries with no locale. Markdown prose and the plain-text fallback
+    /// both use this segmenter.
+    ///
+    /// ```
+    /// use text_splitter::{MarkdownSplitter, SentenceSegmenter};
+    ///
+    /// struct OneSentence;
+    /// impl SentenceSegmenter for OneSentence {
+    ///     fn boundaries(&self, text: &str) -> Vec<usize> {
+    ///         vec![0, text.len()]
+    ///     }
+    /// }
+    ///
+    /// let chunks = MarkdownSplitter::new(64)
+    ///     .with_sentences(OneSentence)
+    ///     .chunks("The U.S. Senate voted.")
+    ///     .collect::<Vec<_>>();
+    /// assert_eq!(chunks, ["The U.S. Senate voted."]);
+    /// ```
+    #[must_use]
+    pub fn with_sentences(mut self, segmenter: impl SentenceSegmenter + 'static) -> Self {
+        self.sentences = SharedSentences::custom(segmenter);
+        self
     }
 }
 
@@ -185,6 +217,10 @@ where
         &self.chunk_config
     }
 
+    fn sentences(&self) -> &dyn SentenceSegmenter {
+        self.sentences.as_ref()
+    }
+
     fn parse(&self, text: &str) -> Vec<(Self::Level, Range<usize>)> {
         let mut ranges = Vec::new();
         // Inline content of the paragraph or list item that is open now.
@@ -218,7 +254,7 @@ where
             } else if !(opens_lead_container(&event) && prose.is_empty()) {
                 // A paragraph or a block quote that opens a list item, a block
                 // quote or a footnote definition keeps the outer start.
-                prose.flush(&mut ranges);
+                prose.flush(&mut ranges, self.sentences.as_ref());
             }
 
             match event {
@@ -291,7 +327,7 @@ where
                 ranges.push((level, range));
             }
         }
-        prose.flush(&mut ranges);
+        prose.flush(&mut ranges, self.sentences.as_ref());
 
         ranges
     }
@@ -509,14 +545,18 @@ impl Prose {
 
     /// Add a `Sentence` range for each sentence of the run, when the run holds
     /// more than one sentence. Then start a new run.
-    fn flush(&mut self, ranges: &mut Vec<(Element, Range<usize>)>) {
+    fn flush(
+        &mut self,
+        ranges: &mut Vec<(Element, Range<usize>)>,
+        sentences: &dyn SentenceSegmenter,
+    ) {
         let container_start = self.container_start.take();
         let Some(run) = self.source.take() else {
             return;
         };
 
         let boundaries = FallbackLevel::Sentence
-            .sections(&self.visible)
+            .sections_with(&self.visible, sentences)
             .skip(1)
             .filter_map(|(offset, _)| self.source_offset(offset))
             .filter(|offset| run.start < *offset && *offset < run.end)
@@ -1160,6 +1200,56 @@ mod tests {
         let chunks = MarkdownSplitter::new(30).chunks(text).collect::<Vec<_>>();
 
         assert_eq!(vec!["It isn't far.", "It certainly isn't visible."], chunks);
+    }
+
+    #[test]
+    fn a_replaced_segmenter_is_what_prose_and_the_fallback_split_on() {
+        struct WholeText;
+        impl SentenceSegmenter for WholeText {
+            fn boundaries(&self, text: &str) -> Vec<usize> {
+                vec![0, text.len()]
+            }
+        }
+
+        let text = "The U.S. Senate voted. Rep. Smith agreed.";
+        let icu = MarkdownSplitter::new(21).chunks(text).collect::<Vec<_>>();
+        let custom = MarkdownSplitter::new(21)
+            .with_sentences(WholeText)
+            .chunks(text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(icu[0], "The U.S.");
+        assert!(custom.iter().any(|chunk| chunk.contains("U.S. Senate")));
+    }
+
+    /// The probe's Unicode cache must not size this segmenter. Its break is
+    /// ten bytes from whatever text it is given, so an end cached for a longer
+    /// prefix is not the end of the suffix. Trusting the cache panics: the
+    /// short cached sentence fits, and the real one does not.
+    #[test]
+    fn a_replaced_segmenter_is_segmented_again_after_a_prefix_is_dropped() {
+        struct PrefixRelative;
+        impl SentenceSegmenter for PrefixRelative {
+            fn boundaries(&self, text: &str) -> Vec<usize> {
+                let end = 10.min(text.len());
+                let mut points = vec![0];
+                if end != 0 {
+                    points.push(end);
+                }
+                if points.last() != Some(&text.len()) {
+                    points.push(text.len());
+                }
+                points
+            }
+        }
+
+        let text = "abcdefghijKLMNOPQRSTUVWXYZ";
+        let chunks: Vec<_> = MarkdownSplitter::new(6)
+            .with_sentences(PrefixRelative)
+            .chunks(text)
+            .collect();
+
+        assert_eq!(chunks.join(""), text);
     }
 
     #[test]

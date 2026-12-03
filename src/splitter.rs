@@ -7,7 +7,7 @@ use either::Either;
 use itertools::Itertools;
 use strum::IntoEnumIterator;
 
-use self::fallback::{FallbackLevel, SentenceProbe, WordProbe};
+use self::fallback::{FallbackLevel, SentenceProbe, WordProbe, ICU_SENTENCES};
 use crate::{
     chunk_size::MemoizedChunkSizer, trim::Trim, ChunkCapacity, ChunkConfig, TryChunkSizer,
 };
@@ -21,6 +21,7 @@ mod text;
 
 #[cfg(feature = "code")]
 pub use code::{CodeSplitter, CodeSplitterError};
+pub use fallback::SentenceSegmenter;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownSplitter;
 pub use text::TextSplitter;
@@ -54,6 +55,12 @@ where
     /// Generate a list of offsets for each semantic level within the text.
     fn parse(&self, text: &str) -> Vec<(Self::Level, Range<usize>)>;
 
+    /// Sentence boundaries for the fallback sentence level, and for Markdown
+    /// prose. The default is Unicode sentence boundaries with no locale.
+    fn sentences(&self) -> &dyn SentenceSegmenter {
+        &ICU_SENTENCES
+    }
+
     /// Returns an iterator over chunks of the text and their byte offsets.
     /// Each chunk will be up to the max size of the `ChunkConfig`.
     fn try_chunk_indices<'splitter, 'text: 'splitter>(
@@ -68,6 +75,7 @@ where
             text,
             self.parse(text),
             Self::TRIM,
+            self.sentences(),
         )
     }
 
@@ -89,6 +97,7 @@ where
             text,
             self.parse(text),
             Self::TRIM,
+            self.sentences(),
         )
     }
 
@@ -278,7 +287,6 @@ where
 }
 
 /// Returns chunks of text with their byte offsets as an iterator.
-#[derive(Debug)]
 struct TextChunks<'text, 'sizer, Sizer, Level>
 where
     Sizer: TryChunkSizer,
@@ -308,6 +316,8 @@ where
     text: &'text str,
     /// The trimming method to apply
     trim: Trim,
+    /// Sentence boundaries for the fallback sentence level.
+    sentences: &'sizer dyn SentenceSegmenter,
     /// Whether iteration has ended, including after a sizing error.
     finished: bool,
 }
@@ -324,6 +334,7 @@ where
         text: &'text str,
         offsets: Vec<(Level, Range<usize>)>,
         trim: Trim,
+        sentences: &'sizer dyn SentenceSegmenter,
     ) -> Self {
         let ChunkConfig {
             capacity,
@@ -347,6 +358,7 @@ where
             word_probe: WordProbe::default(),
             text,
             trim,
+            sentences,
             finished: false,
         }
     }
@@ -568,7 +580,7 @@ where
                         return Either::Left(words);
                     }
                 }
-                Either::Right(level.sections(remaining_text))
+                Either::Right(level.sections_with(remaining_text, self.sentences))
             };
             // At a fixed capacity, a fallback level whose first section runs past
             // the window is judged on the prefix inside it, so a long run without
@@ -590,10 +602,12 @@ where
                 let first_sections = FallbackLevel::iter()
                     .filter_map(|level| {
                         let (first, truncated) = match level {
-                            FallbackLevel::Sentence => {
-                                self.sentence_probe
-                                    .first_within(self.text, self.cursor, window)?
-                            }
+                            FallbackLevel::Sentence => self.sentence_probe.first_within_with(
+                                self.text,
+                                self.cursor,
+                                window,
+                                self.sentences,
+                            )?,
                             FallbackLevel::Word => {
                                 let mut words = level.sections(remaining_text).peekable();
                                 let (first, truncated) = self.word_probe.first_within(
@@ -812,7 +826,6 @@ pub struct ChunkCharIndex<'text> {
 }
 
 /// Returns chunks of text with their byte and character offsets as an iterator.
-#[derive(Debug)]
 struct TextChunksWithCharIndices<'text, 'sizer, Sizer, Level>
 where
     Sizer: TryChunkSizer,
@@ -840,10 +853,11 @@ where
         text: &'text str,
         offsets: Vec<(Level, Range<usize>)>,
         trim: Trim,
+        sentences: &'sizer dyn SentenceSegmenter,
     ) -> Self {
         Self {
             text,
-            text_chunks: TextChunks::new(chunk_config, text, offsets, trim),
+            text_chunks: TextChunks::new(chunk_config, text, offsets, trim, sentences),
             byte_offset: 0,
             char_offset: 0,
         }

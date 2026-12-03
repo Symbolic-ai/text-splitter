@@ -8,7 +8,10 @@ use std::ops::Range;
 use memchr::memchr2_iter;
 
 use crate::{
-    splitter::{SemanticLevel, Splitter},
+    splitter::{
+        fallback::{SentenceSegmenter, SharedSentences},
+        SemanticLevel, Splitter,
+    },
     ChunkConfig, ChunkSizer, TryChunkSizer,
 };
 
@@ -24,6 +27,8 @@ where
 {
     /// Method of determining chunk sizes.
     chunk_config: ChunkConfig<Sizer>,
+    /// Sentence boundaries for the fallback sentence level.
+    sentences: SharedSentences,
 }
 
 impl<Sizer> TextSplitter<Sizer>
@@ -42,7 +47,16 @@ where
     pub fn new(chunk_config: impl Into<ChunkConfig<Sizer>>) -> Self {
         Self {
             chunk_config: chunk_config.into(),
+            sentences: SharedSentences::default(),
         }
+    }
+
+    /// Replace the sentence segmenter used by the fallback sentence level.
+    /// The default is Unicode sentence boundaries with no locale.
+    #[must_use]
+    pub fn with_sentences(mut self, segmenter: impl SentenceSegmenter + 'static) -> Self {
+        self.sentences = SharedSentences::custom(segmenter);
+        self
     }
 }
 
@@ -175,6 +189,10 @@ where
 
     fn chunk_config(&self) -> &ChunkConfig<Sizer> {
         &self.chunk_config
+    }
+
+    fn sentences(&self) -> &dyn SentenceSegmenter {
+        self.sentences.as_ref()
     }
 
     fn parse(&self, text: &str) -> Vec<(Self::Level, Range<usize>)> {
