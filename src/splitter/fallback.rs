@@ -302,8 +302,10 @@ impl FallbackLevel {
         match self.sections_with(&text[..end], sentences).next() {
             // A boundary near the cut may disappear with more context.
             Some((_, section)) if section.len() >= end / 2 => Some((section, true)),
-            // A boundary well before the cut: confirm it on the whole text,
-            // which only has to segment up to it.
+            // A boundary well before the cut may move once the rest of the
+            // suffix is visible. Confirm it there. The root ICU segmenter
+            // stops at the first boundary; a replaced segmenter returns
+            // every boundary of that suffix.
             Some((_, section)) if section.len() < end => self
                 .sections_with(text, sentences)
                 .next()
