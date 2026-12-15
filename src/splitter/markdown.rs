@@ -1222,12 +1222,14 @@ mod tests {
         assert!(custom.iter().any(|chunk| chunk.contains("U.S. Senate")));
     }
 
-    /// The probe's Unicode cache must not size this segmenter. Its break is
+    /// The probe's Unicode cache must not size this segmenter: its break is
     /// ten bytes from whatever text it is given, so an end cached for a longer
-    /// prefix is not the end of the suffix. Trusting the cache panics: the
-    /// short cached sentence fits, and the real one does not.
+    /// prefix is not the end of the suffix. Trusting that cache panics: the
+    /// short cached sentence fits, and the real one does not. The fallback
+    /// segments the second chunk's start once ("KLMNOPQRS " ends ten bytes
+    /// in) and reads the rest of the text from that call.
     #[test]
-    fn a_replaced_segmenter_is_segmented_again_after_a_prefix_is_dropped() {
+    fn a_replaced_segmenter_is_not_sized_by_the_unicode_cache() {
         struct PrefixRelative;
         impl SentenceSegmenter for PrefixRelative {
             fn boundaries(&self, text: &str) -> Vec<usize> {
@@ -1243,13 +1245,16 @@ mod tests {
             }
         }
 
-        let text = "abcdefghijKLMNOPQRSTUVWXYZ";
-        let chunks: Vec<_> = MarkdownSplitter::new(6)
+        let text = "abcdefghij KLMNOPQRS TUVWXYZ abcdefghij";
+        let chunks: Vec<_> = MarkdownSplitter::new(20)
             .with_sentences(PrefixRelative)
             .chunks(text)
             .collect();
 
-        assert_eq!(chunks.join(""), text);
+        assert_eq!(
+            vec!["abcdefghij", "KLMNOPQRS", "TUVWXYZ abcdefghij"],
+            chunks
+        );
     }
 
     #[test]

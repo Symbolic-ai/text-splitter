@@ -191,3 +191,48 @@ fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
         text.len()
     );
 }
+
+/// Near the end of a text the whole rest fits in the probe's window. The
+/// probe and the chunk's sections must still read the same boundaries: when
+/// they did not, a stray quotation mark gave the probe a short sentence and the
+/// sections a long one, and the splitter panicked on a chunk over capacity.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_replaced_segmenter_keeps_every_chunk_within_capacity_near_the_end() {
+    let sentences = [
+        "He said \"we left early. ",
+        "The road was long\" and wet. ",
+        "It rained. ",
+        "A \"stray mark. ",
+        "The mill stood by the river for a hundred years. ",
+        "Short. ",
+    ];
+    for seed in 0..60_usize {
+        let mut text = String::new();
+        let mut state = seed;
+        for _ in 0..(20 + seed * 3) {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            text.push_str(sentences[(state >> 33) % sentences.len()]);
+        }
+        for capacity in [12, 20, 30, 45, 64, 100, 160] {
+            let splitter = MarkdownSplitter::new(
+                ChunkConfig::new(capacity)
+                    .with_sizer(Characters)
+                    .with_trim(false),
+            )
+            .with_sentences(PairedQuotes::default());
+            let mut end = 0;
+            for (offset, chunk) in splitter.chunk_indices(&text) {
+                assert_eq!(offset, end, "seed {seed} capacity {capacity}");
+                assert!(
+                    Characters.size(chunk) <= capacity,
+                    "seed {seed} capacity {capacity}: {chunk:?}"
+                );
+                end = offset + chunk.len();
+            }
+            assert_eq!(end, text.len(), "seed {seed} capacity {capacity}");
+        }
+    }
+}

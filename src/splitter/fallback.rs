@@ -2,7 +2,6 @@ use std::{
     cell::RefCell,
     iter::Peekable,
     ops::Range,
-    rc::Rc,
     sync::{Arc, LazyLock},
 };
 
@@ -30,6 +29,11 @@ static SENTENCE_SEGMENTER: LazyLock<SentenceSegmenterBorrowed<'static>> =
 /// `0` or `text.len()` is filled in, so the ranges cover the text.
 pub trait SentenceSegmenter: Send + Sync {
     /// Byte offsets where sentences break in `text`.
+    ///
+    /// The splitter reads the sentences after each of these offsets from the
+    /// same call: it does not segment the text again from a later boundary.
+    /// A chunk that starts inside a sentence segments only the rest of that
+    /// sentence.
     fn boundaries(&self, text: &str) -> Vec<usize>;
 
     /// Whether a sentence end found for a longer prefix is still the end after
@@ -37,8 +41,9 @@ pub trait SentenceSegmenter: Send + Sync {
     ///
     /// The root ICU segmenter has that property, so the probe reuses the end.
     /// A replaced segmenter may not. A quote or a list marker later in the
-    /// suffix can move the end, so the probe does not reuse it. It confirms a
-    /// sentence end with the boundaries of a suffix segmented once.
+    /// suffix can move the end, so the probe does not reuse the end of a
+    /// window. It confirms a sentence end with the boundaries of the rest of
+    /// the text, read as [`Self::boundaries`] describes.
     fn keeps_cached_end(&self) -> bool {
         false
     }
@@ -110,42 +115,113 @@ fn sentence_breakpoints(text: &str, sentences: &dyn SentenceSegmenter) -> Vec<us
 /// A replaced segmenter can look far ahead: `sentencex` pairs quotation marks
 /// across a whole paragraph, so the first sentence of a suffix depends on the
 /// quotes after it. Segmenting the rest of the text again for each chunk costs
-/// time that grows with the square of a long paragraph. A later suffix that
-/// starts on one of these boundaries reads its sentences from them instead.
-/// A suffix that starts inside a sentence is segmented again, and its
-/// boundaries replace these.
+/// time that grows with the square of a long paragraph (SYM-9863).
+///
+/// A later suffix that starts on one of these boundaries reads its sentences
+/// from them, so the splitter reads one segmentation of the text, not a new
+/// one from each chunk's start. A suffix that starts inside a sentence
+/// segments only the rest of that sentence (`head`); the boundaries after it
+/// stay. A suffix that starts outside them is segmented to its end again.
 #[derive(Debug, Default)]
 pub(super) struct SuffixSentences {
-    points: Rc<[usize]>,
+    /// Boundaries of the rest of the sentence a suffix started inside.
+    head: Arc<[usize]>,
+    /// Boundaries of the last suffix segmented to its end.
+    base: Arc<[usize]>,
+    /// The first boundary of `base` after `head`.
+    tail: usize,
+}
+
+/// The boundaries a suffix reads: `head[start..]`, then `base[tail..]`.
+struct SuffixPoints {
+    head: Arc<[usize]>,
+    start: usize,
+    base: Arc<[usize]>,
+    tail: usize,
+}
+
+impl SuffixPoints {
+    fn into_iter(self) -> impl Iterator<Item = usize> {
+        let head_len = self.head.len();
+        let base_len = self.base.len();
+        let Self {
+            head,
+            start,
+            base,
+            tail,
+        } = self;
+        (start..head_len)
+            .map(move |index| head[index])
+            .chain((tail..base_len).map(move |index| base[index]))
+    }
 }
 
 impl SuffixSentences {
-    /// The boundaries of `text[offset..]`, and the index of `offset` in them.
+    fn read(&self, start: usize) -> SuffixPoints {
+        SuffixPoints {
+            head: Arc::clone(&self.head),
+            start,
+            base: Arc::clone(&self.base),
+            tail: self.tail,
+        }
+    }
+
+    /// The boundaries of `text[offset..]`, starting at `offset`.
     fn points_from(
         &mut self,
         text: &str,
         offset: usize,
         sentences: &dyn SentenceSegmenter,
-    ) -> (Rc<[usize]>, usize) {
-        let next = self.points.partition_point(|point| *point <= offset);
-        if next > 0 && self.points[next - 1] == offset {
-            return (Rc::clone(&self.points), next - 1);
+    ) -> SuffixPoints {
+        let next = self.head.partition_point(|point| *point <= offset);
+        if next > 0 && self.head[next - 1] == offset {
+            return self.read(next - 1);
         }
-        self.points = match self.points.get(next) {
-            // `offset` is inside a cached sentence. Segment only the rest of
-            // that sentence: the boundaries after it stay, so a long
-            // paragraph is not segmented again to its end for each chunk.
-            Some(&end) if next > 0 => sentence_breakpoints(&text[offset..end], sentences)
-                .into_iter()
-                .map(|point| point + offset)
-                .chain(self.points[next + 1..].iter().copied())
-                .collect(),
-            _ => sentence_breakpoints(&text[offset..], sentences)
-                .into_iter()
-                .map(|point| point + offset)
-                .collect(),
-        };
-        (Rc::clone(&self.points), 0)
+        if next > 0 && next < self.head.len() {
+            // Inside the refined sentence: refine the rest of it again.
+            let end = self.head[next];
+            self.head = Self::refine(text, offset, end, sentences)
+                .chain(self.head[next + 1..].iter().copied())
+                .collect();
+            return self.read(0);
+        }
+        let base = &self.base[self.tail..];
+        let next = base.partition_point(|point| *point <= offset);
+        if next > 0 && base[next - 1] == offset {
+            self.head = Arc::default();
+            self.tail += next - 1;
+            return self.read(0);
+        }
+        // A sentence of the cached boundaries holds `offset` when a boundary
+        // lies before it, in `base` or at the end of `head`.
+        let starts_before = next > 0 || !self.head.is_empty();
+        if let Some(&end) = base.get(next).filter(|_| starts_before) {
+            // Segment only the rest of that sentence: the boundaries after it
+            // stay, so a long paragraph is not segmented again to its end
+            // for each chunk.
+            self.head = Self::refine(text, offset, end, sentences).collect();
+            self.tail += next + 1;
+            return self.read(0);
+        }
+        self.head = Arc::default();
+        self.base = sentence_breakpoints(&text[offset..], sentences)
+            .into_iter()
+            .map(|point| point + offset)
+            .collect();
+        self.tail = 0;
+        self.read(0)
+    }
+
+    /// The boundaries of `text[offset..end]`, as absolute offsets.
+    fn refine(
+        text: &str,
+        offset: usize,
+        end: usize,
+        sentences: &dyn SentenceSegmenter,
+    ) -> impl Iterator<Item = usize> + use<> {
+        sentence_breakpoints(&text[offset..end], sentences)
+            .into_iter()
+            .map(move |point| point + offset)
     }
 
     /// The sentences of `text[offset..]`, with offsets relative to `offset`,
@@ -156,9 +232,11 @@ impl SuffixSentences {
         offset: usize,
         sentences: &dyn SentenceSegmenter,
     ) -> impl Iterator<Item = (usize, &'text str)> + use<'text> {
-        let (points, start) = cache.borrow_mut().points_from(text, offset, sentences);
-        let ends = (start..points.len()).map(move |index| points[index] - offset);
-        sentence_sections(&text[offset..], ends)
+        let points = cache.borrow_mut().points_from(text, offset, sentences);
+        sentence_sections(
+            &text[offset..],
+            points.into_iter().map(move |point| point - offset),
+        )
     }
 }
 
@@ -380,11 +458,10 @@ impl FallbackLevel {
         sentences: &dyn SentenceSegmenter,
         confirm: impl FnOnce() -> Option<&'text str>,
     ) -> Option<(&'text str, bool)> {
+        // The whole text fits in the window. Read it from the same source as a
+        // confirm, so the probe and the chunk's sections agree.
         if window >= text.len() {
-            return self
-                .sections_with(text, sentences)
-                .next()
-                .map(|(_, section)| (section, false));
+            return confirm().map(|section| (section, false));
         }
 
         let mut end = window.max(1);
@@ -623,6 +700,15 @@ mod tests {
         // Starting inside a sentence segments only the rest of that sentence.
         assert_eq!(sections(24), fresh(24));
         assert_eq!(*segmenter.0.lock().unwrap(), vec![text, &text[24..31]]);
+
+        // The refined sentence ends on a cached boundary, and a start inside
+        // the sentence after it segments only that sentence.
+        assert_eq!(sections(31), fresh(31));
+        assert_eq!(sections(33), fresh(33));
+        assert_eq!(
+            *segmenter.0.lock().unwrap(),
+            vec![text, &text[24..31], &text[33..]]
+        );
     }
 
     #[test]
