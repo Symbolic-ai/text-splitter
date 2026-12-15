@@ -1,5 +1,10 @@
 use std::{
-    cell::Cell, cmp::Ordering, collections::BTreeMap, convert::Infallible, fmt, iter::once,
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    collections::BTreeMap,
+    convert::Infallible,
+    fmt,
+    iter::once,
     ops::Range,
 };
 
@@ -7,7 +12,7 @@ use either::Either;
 use itertools::Itertools;
 use strum::IntoEnumIterator;
 
-use self::fallback::{FallbackLevel, SentenceProbe, WordProbe, ICU_SENTENCES};
+use self::fallback::{FallbackLevel, SentenceProbe, SuffixSentences, WordProbe, ICU_SENTENCES};
 use crate::{
     chunk_size::MemoizedChunkSizer, trim::Trim, ChunkCapacity, ChunkConfig, TryChunkSizer,
 };
@@ -310,6 +315,8 @@ where
     semantic_split: SemanticSplitRanges<Level>,
     /// Avoid searching for the same distant fallback sentence boundary on every chunk.
     sentence_probe: SentenceProbe,
+    /// Boundaries a replaced sentence segmenter found once for the rest of the text.
+    suffix_sentences: RefCell<SuffixSentences>,
     /// Avoid segmenting the same long run without word breaks on every chunk.
     word_probe: WordProbe,
     /// Original text to iterate over and generate chunks from
@@ -355,6 +362,7 @@ where
             prev_item_end: 0,
             semantic_split: SemanticSplitRanges::new(offsets),
             sentence_probe: SentenceProbe::default(),
+            suffix_sentences: RefCell::default(),
             word_probe: WordProbe::default(),
             text,
             trim,
@@ -580,7 +588,17 @@ where
                         return Either::Left(words);
                     }
                 }
-                Either::Right(level.sections_with(remaining_text, self.sentences))
+                if level == FallbackLevel::Sentence && !self.sentences.keeps_cached_end() {
+                    return Either::Right(Either::Left(SuffixSentences::sections(
+                        &self.suffix_sentences,
+                        self.text,
+                        self.cursor,
+                        self.sentences,
+                    )));
+                }
+                Either::Right(Either::Right(
+                    level.sections_with(remaining_text, self.sentences),
+                ))
             };
             // At a fixed capacity, a fallback level whose first section runs past
             // the window is judged on the prefix inside it, so a long run without
@@ -607,6 +625,7 @@ where
                                 self.cursor,
                                 window,
                                 self.sentences,
+                                &self.suffix_sentences,
                             )?,
                             FallbackLevel::Word => {
                                 let mut words = level.sections(remaining_text).peekable();

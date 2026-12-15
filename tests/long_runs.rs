@@ -115,3 +115,79 @@ fn the_window_grows_when_a_chunk_spans_more_bytes_than_it() {
     assert_eq!(chunks.len(), 8);
     assert!(chunks.iter().all(|(_, chunk)| chunk.len() == 5_000));
 }
+
+/// Breaks after ". " outside a quotation, pairing quotation marks from the start of
+/// the text it is given, as `sentencex` does. Where a suffix starts changes
+/// which marks pair, so a sentence end depends on every quote after it.
+/// Counts the bytes it segments.
+#[derive(Default)]
+struct PairedQuotes {
+    segmented: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl text_splitter::SentenceSegmenter for PairedQuotes {
+    fn boundaries(&self, text: &str) -> Vec<usize> {
+        self.segmented
+            .fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
+        // The Markdown splitter segments its visible text, with smart quotes.
+        let quotes = text
+            .match_indices(['"', '“', '”'])
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let quoted = quotes
+            .chunks_exact(2)
+            .map(|pair| pair[0]..pair[1])
+            .collect::<Vec<_>>();
+        let mut points = vec![0];
+        points.extend(
+            text.match_indices(". ")
+                .map(|(i, _)| i + 2)
+                .filter(|end| !quoted.iter().any(|range| range.contains(end))),
+        );
+        points.push(text.len());
+        points
+    }
+}
+
+/// One long paragraph whose quotation marks do not pair up (OCR text, SYM-9863):
+/// the confirm step reads the boundaries of a suffix it segmented once, so the
+/// segmenter sees each byte a bounded number of times, not once per chunk.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
+    let mut text = String::new();
+    for i in 0..4_000 {
+        // A quotation spans about twenty sentences, more than a chunk.
+        text.push_str(match i % 41 {
+            0 => "He said \"we left the town early. ",
+            20 => "It rained all day. The road was long\" and wet. ",
+            _ => "The road went on past the river and the mill. ",
+        });
+    }
+    let segmenter = PairedQuotes::default();
+    let segmented = std::sync::Arc::clone(&segmenter.segmented);
+    let capacity = 300;
+    let splitter = MarkdownSplitter::new(
+        ChunkConfig::new(capacity)
+            .with_sizer(Characters)
+            .with_trim(false),
+    )
+    .with_sentences(segmenter);
+    let chunks = splitter.chunk_indices(&text).collect::<Vec<_>>();
+
+    let mut end = 0;
+    for &(offset, chunk) in &chunks {
+        assert_eq!(offset, end);
+        assert!(Characters.size(chunk) <= capacity);
+        end = offset + chunk.len();
+    }
+    assert_eq!(end, text.len());
+    // Segmenting the rest of the paragraph for each chunk reads about
+    // chunks × text / 2 bytes, here more than 100 times the text.
+    let segmented = segmented.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        segmented < 20 * text.len(),
+        "segmented {segmented} bytes of a {} byte text",
+        text.len()
+    );
+}

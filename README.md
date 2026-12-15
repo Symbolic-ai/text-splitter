@@ -22,6 +22,7 @@ The branch `symbolic/v0.33.6` is upstream's `v0.33.6` tag plus these commits:
 | Keep a list marker and a word part in one chunk | "1. " is not a sentence of its own, and a word that touches inline markup ("`foo`s") is not cut. |
 | Keep a link or an image out of a joined word | A word joined to a link never puts the URL inside a section the word fallback can cut. |
 | Let a caller supply the sentence segmenter the Sentence level uses | `MarkdownSplitter::with_sentences` and `TextSplitter::with_sentences`. The default stays the root ICU segmenter. |
+| Confirm a replaced segmenter's sentence end from boundaries found once | A replaced segmenter was run again on the whole rest of the text for each chunk that needed a sentence end confirmed. A long paragraph with quotation marks that do not pair up (OCR text) took time that grew with the square of the paragraph: 1 MB took 70 s at 300 tokens. The splitter now keeps the boundaries of the last suffix it segmented. A chunk that starts on one of them reads its sentences from them. A chunk that starts inside a sentence segments only the rest of that sentence. The same 1 MB takes 0.4 s. The default ICU path does not change. |
 
 `MarkdownSplitter::with_sentences` and `TextSplitter::with_sentences` replace the sentence segmenter. The default stays Unicode sentence boundaries with no locale. Markdown prose and the plain-text fallback both use the replacement, including the list-marker join.
 
@@ -33,7 +34,7 @@ Dropped when the fork moved from 0.28.0 (rev `e46a8c0`) to 0.33.6:
 - **The old quadratic fix** (`98fedf3`). Upstream's own boundary probe (`da32637`, v0.32.0) now covers the semantic levels it fixed. The first commit above carries over its fallback-level window.
 - **The ranged-capacity guard.** `cortex_text` always uses a fixed capacity.
 
-To update the fork, branch `symbolic/vX.Y.Z` from the new upstream tag, cherry-pick the five code commits and the segmenter-hook commit, and run `cargo test -p text-splitter --all-features`. Then follow the Symbolic guide to point `cortex_text` at the new commit and compare its chunks before and after.
+To update the fork, branch `symbolic/vX.Y.Z` from the new upstream tag, cherry-pick the five code commits, the segmenter-hook commit and the confirm commit, and run `cargo test -p text-splitter --all-features`. Then follow the Symbolic guide to point `cortex_text` at the new commit and compare its chunks before and after.
 
 The fork can go away when upstream has the window, the Markdown `Sentence` level, and a way for the caller to supply the sentence segmenter, or equivalents, or when Symbolic stops using `MarkdownSplitter`.
 

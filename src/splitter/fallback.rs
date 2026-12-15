@@ -1,6 +1,8 @@
 use std::{
+    cell::RefCell,
     iter::Peekable,
     ops::Range,
+    rc::Rc,
     sync::{Arc, LazyLock},
 };
 
@@ -35,7 +37,8 @@ pub trait SentenceSegmenter: Send + Sync {
     ///
     /// The root ICU segmenter has that property, so the probe reuses the end.
     /// A replaced segmenter may not. A quote or a list marker later in the
-    /// suffix can move the end, so the probe segments the suffix again.
+    /// suffix can move the end, so the probe does not reuse it. It confirms a
+    /// sentence end with the boundaries of a suffix segmented once.
     fn keeps_cached_end(&self) -> bool {
         false
     }
@@ -101,6 +104,64 @@ fn sentence_breakpoints(text: &str, sentences: &dyn SentenceSegmenter) -> Vec<us
     points
 }
 
+/// Sentence boundaries of the last suffix that a replaced segmenter
+/// segmented, as absolute byte offsets.
+///
+/// A replaced segmenter can look far ahead: `sentencex` pairs quotation marks
+/// across a whole paragraph, so the first sentence of a suffix depends on the
+/// quotes after it. Segmenting the rest of the text again for each chunk costs
+/// time that grows with the square of a long paragraph. A later suffix that
+/// starts on one of these boundaries reads its sentences from them instead.
+/// A suffix that starts inside a sentence is segmented again, and its
+/// boundaries replace these.
+#[derive(Debug, Default)]
+pub(super) struct SuffixSentences {
+    points: Rc<[usize]>,
+}
+
+impl SuffixSentences {
+    /// The boundaries of `text[offset..]`, and the index of `offset` in them.
+    fn points_from(
+        &mut self,
+        text: &str,
+        offset: usize,
+        sentences: &dyn SentenceSegmenter,
+    ) -> (Rc<[usize]>, usize) {
+        let next = self.points.partition_point(|point| *point <= offset);
+        if next > 0 && self.points[next - 1] == offset {
+            return (Rc::clone(&self.points), next - 1);
+        }
+        self.points = match self.points.get(next) {
+            // `offset` is inside a cached sentence. Segment only the rest of
+            // that sentence: the boundaries after it stay, so a long
+            // paragraph is not segmented again to its end for each chunk.
+            Some(&end) if next > 0 => sentence_breakpoints(&text[offset..end], sentences)
+                .into_iter()
+                .map(|point| point + offset)
+                .chain(self.points[next + 1..].iter().copied())
+                .collect(),
+            _ => sentence_breakpoints(&text[offset..], sentences)
+                .into_iter()
+                .map(|point| point + offset)
+                .collect(),
+        };
+        (Rc::clone(&self.points), 0)
+    }
+
+    /// The sentences of `text[offset..]`, with offsets relative to `offset`,
+    /// as [`FallbackLevel::sections_with`] returns them for that suffix.
+    pub(super) fn sections<'text>(
+        cache: &RefCell<Self>,
+        text: &'text str,
+        offset: usize,
+        sentences: &dyn SentenceSegmenter,
+    ) -> impl Iterator<Item = (usize, &'text str)> + use<'text> {
+        let (points, start) = cache.borrow_mut().points_from(text, offset, sentences);
+        let ends = (start..points.len()).map(move |index| points[index] - offset);
+        sentence_sections(&text[offset..], ends)
+    }
+}
+
 /// The first sentence of the last suffix probed, in absolute byte offsets.
 #[derive(Debug, Default)]
 pub(super) struct SentenceProbe {
@@ -129,15 +190,18 @@ impl SentenceProbe {
         offset: usize,
         window: usize,
     ) -> Option<(&'text str, bool)> {
-        self.first_within_with(text, offset, window, &ICU_SENTENCES)
+        self.first_within_with(text, offset, window, &ICU_SENTENCES, &RefCell::default())
     }
 
+    /// Like [`Self::first_within`], with the splitter's segmenter. A replaced
+    /// segmenter confirms a sentence end with `suffixes`.
     pub(super) fn first_within_with<'text>(
         &mut self,
         text: &'text str,
         offset: usize,
         window: usize,
         sentences: &dyn SentenceSegmenter,
+        suffixes: &RefCell<SuffixSentences>,
     ) -> Option<(&'text str, bool)> {
         let suffix = &text[offset..];
         if sentences.keeps_cached_end()
@@ -151,8 +215,20 @@ impl SentenceProbe {
             self.range.start = offset;
             return Some((&text[self.range.clone()], false));
         }
-        let (sentence, truncated) =
-            FallbackLevel::Sentence.first_section_within_with(suffix, window, sentences)?;
+        let (sentence, truncated) = if sentences.keeps_cached_end() {
+            FallbackLevel::Sentence.first_section_within_with(suffix, window, sentences)?
+        } else {
+            FallbackLevel::Sentence.first_section_within_confirming(
+                suffix,
+                window,
+                sentences,
+                || {
+                    SuffixSentences::sections(suffixes, text, offset, sentences)
+                        .next()
+                        .map(|(_, section)| section)
+                },
+            )?
+        };
         if !truncated {
             self.range = offset..offset + sentence.len();
         }
@@ -287,6 +363,23 @@ impl FallbackLevel {
         window: usize,
         sentences: &dyn SentenceSegmenter,
     ) -> Option<(&'text str, bool)> {
+        self.first_section_within_confirming(text, window, sentences, || {
+            self.sections_with(text, sentences)
+                .next()
+                .map(|(_, section)| section)
+        })
+    }
+
+    /// Like [`Self::first_section_within_with`], but `confirm` gives the first
+    /// section of the whole of `text` when a boundary well inside the window
+    /// needs confirming.
+    fn first_section_within_confirming<'text>(
+        self,
+        text: &'text str,
+        window: usize,
+        sentences: &dyn SentenceSegmenter,
+        confirm: impl FnOnce() -> Option<&'text str>,
+    ) -> Option<(&'text str, bool)> {
         if window >= text.len() {
             return self
                 .sections_with(text, sentences)
@@ -304,12 +397,9 @@ impl FallbackLevel {
             Some((_, section)) if section.len() >= end / 2 => Some((section, true)),
             // A boundary well before the cut may move once the rest of the
             // suffix is visible. Confirm it there. The root ICU segmenter
-            // stops at the first boundary; a replaced segmenter returns
-            // every boundary of that suffix.
-            Some((_, section)) if section.len() < end => self
-                .sections_with(text, sentences)
-                .next()
-                .map(|(_, section)| (section, false)),
+            // stops at the first boundary; a replaced segmenter reads it from
+            // the boundaries of a suffix it segmented once.
+            Some((_, section)) if section.len() < end => confirm().map(|section| (section, false)),
             _ => Some((&text[..end], true)),
         }
     }
@@ -343,22 +433,28 @@ impl FallbackLevel {
             // next word starts with a capital letter. It is not a sentence:
             // it stays with the words after it. The marker rule runs on the
             // caller's boundaries, so a replaced segmenter keeps the same join.
-            Self::Sentence => {
-                let points = sentence_breakpoints(text, sentences);
-                points
-                    .into_iter()
-                    .tuple_windows()
-                    .map(|(i, j)| (i, &text[i..j]))
-                    .coalesce(|(i, a), (j, b)| {
-                        if is_list_marker(a) {
-                            Ok((i, &text[i..j + b.len()]))
-                        } else {
-                            Err(((i, a), (j, b)))
-                        }
-                    })
-            }
+            Self::Sentence => sentence_sections(text, sentence_breakpoints(text, sentences)),
         }
     }
+}
+
+/// The sentences between consecutive `points` of `text`, with a list marker
+/// joined to the sentence after it.
+fn sentence_sections(
+    text: &str,
+    points: impl IntoIterator<Item = usize>,
+) -> impl Iterator<Item = (usize, &str)> {
+    points
+        .into_iter()
+        .tuple_windows()
+        .map(|(i, j)| (i, &text[i..j]))
+        .coalesce(|(i, a), (j, b)| {
+            if is_list_marker(a) {
+                Ok((i, &text[i..j + b.len()]))
+            } else {
+                Err(((i, a), (j, b)))
+            }
+        })
 }
 
 /// True for a section that holds only an ordered list marker: one to nine
@@ -478,16 +574,55 @@ mod tests {
         let mut probe = SentenceProbe::default();
         assert_eq!(
             probe
-                .first_within_with(text, 0, usize::MAX, &segmenter)
+                .first_within_with(text, 0, usize::MAX, &segmenter, &RefCell::default())
                 .map(|(sentence, _)| sentence),
             Some(&text[..10])
         );
         assert_eq!(
             probe
-                .first_within_with(text, 4, usize::MAX, &segmenter)
+                .first_within_with(text, 4, usize::MAX, &segmenter, &RefCell::default())
                 .map(|(sentence, _)| sentence),
             Some(&text[4..14])
         );
+    }
+
+    /// Records each text it segments, and breaks after every ". ".
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    impl SentenceSegmenter for Recording {
+        fn boundaries(&self, text: &str) -> Vec<usize> {
+            self.0.lock().unwrap().push(text.to_string());
+            text.match_indices(". ").map(|(i, _)| i + 2).collect()
+        }
+    }
+
+    #[test]
+    fn suffix_sentences_segment_the_rest_of_the_text_once() {
+        let text = "One two. Three four. Five six. Seven.";
+        let segmenter = Recording::default();
+        let cache = RefCell::default();
+        let sections = |offset| {
+            SuffixSentences::sections(&cache, text, offset, &segmenter)
+                .map(|(start, section)| (start, section.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let fresh = |offset: usize| {
+            FallbackLevel::Sentence
+                .sections_with(&text[offset..], &Recording::default())
+                .map(|(start, section)| (start, section.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        // Starting on a boundary reads the cached boundaries.
+        assert_eq!(sections(0), fresh(0));
+        assert_eq!(sections(9), fresh(9));
+        assert_eq!(sections(21), fresh(21));
+        assert_eq!(*segmenter.0.lock().unwrap(), vec![text]);
+
+        // Starting inside a sentence segments only the rest of that sentence.
+        assert_eq!(sections(24), fresh(24));
+        assert_eq!(*segmenter.0.lock().unwrap(), vec![text, &text[24..31]]);
     }
 
     #[test]
