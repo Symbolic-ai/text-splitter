@@ -130,31 +130,34 @@ impl text_splitter::SentenceSegmenter for PairedQuotes {
         self.segmented
             .fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
         // The Markdown splitter segments its visible text, with smart quotes.
-        let quotes = text
+        let marks = text
             .match_indices(['"', '“', '”'])
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        let quoted = quotes
-            .chunks_exact(2)
-            .map(|pair| pair[0]..pair[1])
+        let spans = marks
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[open, close]| open..close)
             .collect::<Vec<_>>();
         let mut points = vec![0];
         points.extend(
             text.match_indices(". ")
                 .map(|(i, _)| i + 2)
-                .filter(|end| !quoted.iter().any(|range| range.contains(end))),
+                .filter(|end| !spans.iter().any(|span| span.contains(end))),
         );
         points.push(text.len());
         points
     }
 }
 
-/// One long paragraph whose quotation marks do not pair up (OCR text, SYM-9863):
-/// the confirm step reads the boundaries of a suffix it segmented once, so the
-/// segmenter sees each byte a bounded number of times, not once per chunk.
-#[cfg(feature = "markdown")]
-#[test]
-fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
+/// One long paragraph where a quotation spans more than a chunk (OCR text,
+/// SYM-9863). Chunks that start inside a quotation see a different pairing of
+/// the marks after them, so the old confirm segmented the rest of the
+/// paragraph for each of them. The confirm now reads the boundaries of a
+/// suffix it segmented once, so the segmenter sees each byte a bounded number
+/// of times, not once per chunk.
+fn long_quoted_paragraph() -> String {
     let mut text = String::new();
     for i in 0..4_000 {
         // A quotation spans about twenty sentences, more than a chunk.
@@ -164,21 +167,20 @@ fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
             _ => "The road went on past the river and the mill. ",
         });
     }
-    let segmenter = PairedQuotes::default();
-    let segmented = std::sync::Arc::clone(&segmenter.segmented);
-    let capacity = 300;
-    let splitter = MarkdownSplitter::new(
-        ChunkConfig::new(capacity)
-            .with_sizer(Characters)
-            .with_trim(false),
-    )
-    .with_sentences(segmenter);
-    let chunks = splitter.chunk_indices(&text).collect::<Vec<_>>();
+    text
+}
 
+const LONG_PARAGRAPH_CAPACITY: usize = 300;
+
+fn assert_bounded_segmentation<'a>(
+    text: &str,
+    chunks: impl Iterator<Item = (usize, &'a str)>,
+    segmented: &std::sync::atomic::AtomicUsize,
+) {
     let mut end = 0;
-    for &(offset, chunk) in &chunks {
+    for (offset, chunk) in chunks {
         assert_eq!(offset, end);
-        assert!(Characters.size(chunk) <= capacity);
+        assert!(Characters.size(chunk) <= LONG_PARAGRAPH_CAPACITY);
         end = offset + chunk.len();
     }
     assert_eq!(end, text.len());
@@ -191,6 +193,178 @@ fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
         text.len()
     );
 }
+
+#[test]
+fn a_replaced_segmenter_segments_a_long_text_paragraph_a_bounded_number_of_times() {
+    let text = long_quoted_paragraph();
+    let segmenter = PairedQuotes::default();
+    let bytes_read = std::sync::Arc::clone(&segmenter.segmented);
+    let splitter = TextSplitter::new(
+        ChunkConfig::new(LONG_PARAGRAPH_CAPACITY)
+            .with_sizer(Characters)
+            .with_trim(false),
+    )
+    .with_sentences(segmenter);
+    assert_bounded_segmentation(&text, splitter.chunk_indices(&text), &bytes_read);
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn a_replaced_segmenter_segments_a_long_paragraph_a_bounded_number_of_times() {
+    let text = long_quoted_paragraph();
+    let segmenter = PairedQuotes::default();
+    let bytes_read = std::sync::Arc::clone(&segmenter.segmented);
+    let splitter = MarkdownSplitter::new(
+        ChunkConfig::new(LONG_PARAGRAPH_CAPACITY)
+            .with_sizer(Characters)
+            .with_trim(false),
+    )
+    .with_sentences(segmenter);
+    assert_bounded_segmentation(&text, splitter.chunk_indices(&text), &bytes_read);
+}
+
+/// A short text whose quotation marks pair differently from different starts.
+/// The chunks are pinned, so a cache that moves or drops a sentence end fails
+/// here even though every chunk still fits.
+const QUOTED: &str = "Ann said \"go home. We wait. Then we eat\" and left. \
+    Bo ran. Cy \"sat down. Di sang. Ed hid. Fay \"wept. Gus came. \
+    Hal said \"no. Ida left\" too. Jo stayed. Kim went. Lu ate. Mo slept. \
+    Ned read \"the long letter out loud. It was cold. We had no wood. \
+    The roof leaked. The dog barked all night\" and stopped. Oz nodded.";
+
+fn pinned_offsets<'a>(chunks: impl Iterator<Item = (usize, &'a str)>) -> Vec<(usize, usize)> {
+    chunks
+        .map(|(offset, chunk)| (offset, chunk.len()))
+        .collect()
+}
+
+#[test]
+fn a_replaced_segmenter_gives_pinned_text_chunks() {
+    let fixed = TextSplitter::new(ChunkConfig::new(20).with_sizer(Characters).with_trim(false))
+        .with_sentences(PairedQuotes::default());
+    let ranged = TextSplitter::new(
+        ChunkConfig::new(12..20)
+            .with_sizer(Characters)
+            .with_trim(false),
+    )
+    .with_sentences(PairedQuotes::default());
+    assert_eq!(pinned_offsets(fixed.chunk_indices(QUOTED)), TEXT_FIXED);
+    assert_eq!(pinned_offsets(ranged.chunk_indices(QUOTED)), TEXT_RANGED);
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn a_replaced_segmenter_gives_pinned_markdown_chunks() {
+    let fixed = MarkdownSplitter::new(ChunkConfig::new(20).with_sizer(Characters).with_trim(false))
+        .with_sentences(PairedQuotes::default());
+    let ranged = MarkdownSplitter::new(
+        ChunkConfig::new(12..20)
+            .with_sizer(Characters)
+            .with_trim(false),
+    )
+    .with_sentences(PairedQuotes::default());
+    assert_eq!(pinned_offsets(fixed.chunk_indices(QUOTED)), MD_FIXED);
+    assert_eq!(pinned_offsets(ranged.chunk_indices(QUOTED)), MD_RANGED);
+}
+
+const TEXT_FIXED: &[(usize, usize)] = &[
+    (0, 19),
+    (19, 9),
+    (28, 17),
+    (45, 14),
+    (59, 17),
+    (76, 14),
+    (90, 11),
+    (101, 10),
+    (111, 18),
+    (129, 11),
+    (140, 11),
+    (151, 18),
+    (169, 10),
+    (179, 19),
+    (198, 17),
+    (215, 13),
+    (228, 16),
+    (244, 17),
+    (261, 19),
+    (280, 20),
+    (300, 10),
+];
+const TEXT_RANGED: &[(usize, usize)] = &[
+    (0, 12),
+    (12, 16),
+    (28, 12),
+    (40, 19),
+    (59, 12),
+    (71, 19),
+    (90, 11),
+    (101, 10),
+    (111, 12),
+    (123, 17),
+    (140, 11),
+    (151, 18),
+    (169, 10),
+    (179, 13),
+    (192, 12),
+    (204, 11),
+    (215, 13),
+    (228, 16),
+    (244, 17),
+    (261, 14),
+    (275, 12),
+    (287, 13),
+    (300, 10),
+];
+#[cfg(feature = "markdown")]
+const MD_FIXED: &[(usize, usize)] = &[
+    (0, 19),
+    (19, 9),
+    (28, 17),
+    (45, 14),
+    (59, 17),
+    (76, 14),
+    (90, 11),
+    (101, 10),
+    (111, 18),
+    (129, 11),
+    (140, 11),
+    (151, 18),
+    (169, 10),
+    (179, 19),
+    (198, 17),
+    (215, 13),
+    (228, 16),
+    (244, 17),
+    (261, 19),
+    (280, 20),
+    (300, 10),
+];
+#[cfg(feature = "markdown")]
+const MD_RANGED: &[(usize, usize)] = &[
+    (0, 12),
+    (12, 16),
+    (28, 12),
+    (40, 19),
+    (59, 12),
+    (71, 19),
+    (90, 11),
+    (101, 10),
+    (111, 12),
+    (123, 17),
+    (140, 11),
+    (151, 18),
+    (169, 10),
+    (179, 13),
+    (192, 12),
+    (204, 11),
+    (215, 13),
+    (228, 16),
+    (244, 17),
+    (261, 14),
+    (275, 12),
+    (287, 13),
+    (300, 10),
+];
 
 /// Near the end of a text the whole rest fits in the probe's window. The
 /// probe and the chunk's sections must still read the same boundaries: when

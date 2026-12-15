@@ -224,8 +224,13 @@ impl SuffixSentences {
             .map(move |point| point + offset)
     }
 
-    /// The sentences of `text[offset..]`, with offsets relative to `offset`,
-    /// as [`FallbackLevel::sections_with`] returns them for that suffix.
+    /// The sentences of `text[offset..]`, with offsets relative to `offset`.
+    ///
+    /// They come from the cached segmentation, not from a new one of this
+    /// suffix. For a segmenter that looks ahead, they can differ from what
+    /// [`FallbackLevel::sections_with`] returns for the suffix: a quotation
+    /// mark with no pair can close a sentence in one segmentation and open one
+    /// in the other.
     pub(super) fn sections<'text>(
         cache: &RefCell<Self>,
         text: &'text str,
@@ -449,8 +454,10 @@ impl FallbackLevel {
     }
 
     /// Like [`Self::first_section_within_with`], but `confirm` gives the first
-    /// section of the whole of `text` when a boundary well inside the window
-    /// needs confirming.
+    /// section of the whole of `text`. It is used when the whole text fits in
+    /// the window, and when a boundary well inside the window needs
+    /// confirming. It must read the same source as the chunk's sections, or the
+    /// probe and the sections disagree near the end of the text.
     fn first_section_within_confirming<'text>(
         self,
         text: &'text str,
@@ -708,6 +715,75 @@ mod tests {
         assert_eq!(
             *segmenter.0.lock().unwrap(),
             vec![text, &text[24..31], &text[33..]]
+        );
+    }
+
+    /// Breaks after ". " outside a quotation, pairing quotation marks from the
+    /// start of the text it is given, so its boundaries depend on where the
+    /// text starts.
+    struct PairedQuotes;
+
+    impl SentenceSegmenter for PairedQuotes {
+        fn boundaries(&self, text: &str) -> Vec<usize> {
+            let marks = text.match_indices('"').map(|(i, _)| i).collect::<Vec<_>>();
+            let spans = marks
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[open, close]| open..close)
+                .collect::<Vec<_>>();
+            text.match_indices(". ")
+                .map(|(i, _)| i + 2)
+                .filter(|end| !spans.iter().any(|span| span.contains(end)))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn suffix_sentences_refine_a_sentence_with_a_segmenter_that_looks_ahead() {
+        let text = "Al said \"go. We wait. Then eat\" and left. Bo ran. Cy sat.";
+        let cache = RefCell::default();
+        let sections = |offset| {
+            SuffixSentences::sections(&cache, text, offset, &PairedQuotes)
+                .map(|(start, section)| (start, section.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        let owned = |sections: &[(usize, &str)]| {
+            sections
+                .iter()
+                .map(|&(start, section)| (start, section.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        // From the start, the quotation pairs and holds its sentence ends.
+        assert_eq!(
+            sections(0),
+            owned(&[
+                (0, "Al said \"go. We wait. Then eat\" and left. "),
+                (42, "Bo ran. "),
+                (50, "Cy sat."),
+            ])
+        );
+        // A start inside the quotation sees only its closing mark, so the
+        // rest of the sentence splits at "wait. "; the cached ends after it stay.
+        assert_eq!(
+            sections(13),
+            owned(&[
+                (0, "We wait. "),
+                (9, "Then eat\" and left. "),
+                (29, "Bo ran. "),
+                (37, "Cy sat."),
+            ])
+        );
+        // A start on a refined boundary reads it.
+        assert_eq!(
+            sections(22),
+            owned(&[
+                (0, "Then eat\" and left. "),
+                (20, "Bo ran. "),
+                (28, "Cy sat.")
+            ])
         );
     }
 
