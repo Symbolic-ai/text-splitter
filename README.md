@@ -12,7 +12,7 @@
 
 This is Symbolic's fork of [benbrandt/text-splitter](https://github.com/benbrandt/text-splitter). Symbolic's `cortex_text` crate, the Rust NIF behind `Cortex.Text`, uses `MarkdownSplitter` to cut documents into chunks under a token budget. It pins a commit of this fork by `rev`. Symbolic's own guide is `docs/text_splitting/text_splitter_fork.md` in the Symbolic repository.
 
-The branch `symbolic/v0.33.6` is upstream's `v0.33.6` tag plus these code commits. Two documentation commits are not in the table: `af273fb` adds this section, and `477ae94` documents the segmenter hook.
+The branch `symbolic/v0.33.6` is upstream's `v0.33.6` tag plus the commits below. The table has one row for each change. The confirm row also covers the two commits after it: one reads the probe's last sentence from the cached boundaries, and one pins the cached sentence ends in tests. The commits that only change this README have no row.
 
 | Commit | What it does for Symbolic |
 | --- | --- |
