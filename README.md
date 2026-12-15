@@ -34,9 +34,9 @@ Dropped when the fork moved from 0.28.0 (rev `e46a8c0`) to 0.33.6:
 - **The old quadratic fix** (`98fedf3`). Upstream's own boundary probe (`da32637`, v0.32.0) now covers the semantic levels it fixed. The first commit above carries over its fallback-level window.
 - **The ranged-capacity guard.** `cortex_text` always uses a fixed capacity.
 
-To update the fork, branch `symbolic/vX.Y.Z` from the new upstream tag, cherry-pick the five code commits, the segmenter-hook commit and the confirm commit, and run `cargo test -p text-splitter --all-features`. Then follow the Symbolic guide to point `cortex_text` at the new commit and compare its chunks before and after.
+To update the fork, branch `symbolic/vX.Y.Z` from the new upstream tag, cherry-pick the five code commits, the segmenter-hook commit and the two confirm commits, and run `cargo test -p text-splitter --all-features`. Then follow the Symbolic guide to point `cortex_text` at the new commit and compare its chunks before and after.
 
-The fork can go away when upstream has the window, the Markdown `Sentence` level, and a way for the caller to supply the sentence segmenter, or equivalents, or when Symbolic stops using `MarkdownSplitter`.
+The fork can go away when upstream has the window, the Markdown `Sentence` level, a way for the caller to supply the sentence segmenter, and a confirm that does not segment a replaced segmenter again to the end of the text for each chunk, or equivalents, or when Symbolic stops using `MarkdownSplitter`.
 
 Large language models (LLMs) can be used for many tasks, but often have a limited context size that can be smaller than documents you might want to use. To use documents of larger length, you often have to split your text into chunks to fit within this context size.
 
