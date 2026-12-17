@@ -152,3 +152,5 @@ gh run rerun <run-id> --repo benbrandt/text-splitter --failed
 Never move an existing release tag, republish a version with different code, or
 bump the version just to retry a failed upload. Leave the GitHub release in
 draft until Python publication succeeds.
+
+Run `cargo test` before you start a release.
