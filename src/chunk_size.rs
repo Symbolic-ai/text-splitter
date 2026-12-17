@@ -130,7 +130,8 @@ impl ChunkCapacity {
     pub fn fits(&self, chunk_size: usize) -> Ordering {
         if chunk_size < self.desired {
             Ordering::Less
-        } else if chunk_size > self.max {
+        } else if chunk_size >= self.max {
+            // A chunk at the max is treated as full, so the splitter stops growing it.
             Ordering::Greater
         } else {
             Ordering::Equal
@@ -381,7 +382,8 @@ where
     ///
     /// Will return an error if the overlap is larger than or equal to the chunk capacity.
     pub fn with_overlap(mut self, overlap: usize) -> Result<Self, ChunkConfigError> {
-        if overlap >= self.capacity.desired {
+        // Allow overlap up to the hard max, for configs that set a loose desired size.
+        if overlap > self.capacity.max {
             Err(ChunkConfigError(
                 ChunkConfigErrorRepr::OverlapLargerThanCapacity,
             ))

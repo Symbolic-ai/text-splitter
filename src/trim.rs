@@ -44,7 +44,8 @@ impl Trim {
             Self::All => {
                 // Figure out how many bytes we lose trimming the beginning
                 let diff = chunk.len() - chunk.trim_start().len();
-                (offset + diff, chunk.trim())
+                // Keep leading spaces so markdown list items stay aligned.
+                (offset + diff, chunk.trim_end())
             }
             #[cfg(any(feature = "markdown", feature = "code"))]
             Self::PreserveIndentation => {
