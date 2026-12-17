@@ -1,4 +1,4 @@
-//! Map byte offsets back to chunk numbers.
+//! Map byte offsets back to chunk indexes.
 
 /// Builds the start offset of each chunk in the original text.
 pub fn offsets(chunks: &[String]) -> Vec<usize> {
