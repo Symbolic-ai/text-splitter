@@ -2,6 +2,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod chunk_size;
+pub mod extras;
 mod splitter;
 mod trim;
 
