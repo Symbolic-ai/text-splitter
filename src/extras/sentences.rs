@@ -1,4 +1,4 @@
-//! A naive sentence counter used for chunk summaries.
+//! A naive sentence counter, used for chunk summaries.
 
 /// Counts sentences by their terminal punctuation.
 pub fn count(text: &str) -> usize {
