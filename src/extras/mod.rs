@@ -1,5 +1,9 @@
+pub mod budget;
 pub mod dedupe;
+pub mod index;
+pub mod merge;
 pub mod paging;
+pub mod sentences;
 pub mod stats;
 pub mod window;
 pub mod wrap;
