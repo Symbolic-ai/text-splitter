@@ -410,3 +410,29 @@ fn a_replaced_segmenter_keeps_every_chunk_within_capacity_near_the_end() {
         }
     }
 }
+
+/// A ranged capacity sizes the whole first section, because a sizer can count
+/// the section as smaller than its prefixes.
+#[test]
+fn a_ranged_capacity_keeps_a_section_that_fits_only_as_a_whole() {
+    struct SmallAsAWhole(usize);
+
+    impl ChunkSizer for SmallAsAWhole {
+        fn size(&self, chunk: &str) -> usize {
+            if chunk.len() == self.0 {
+                1
+            } else {
+                chunk.len()
+            }
+        }
+    }
+
+    let text = "é".repeat(2_000);
+    let splitter = TextSplitter::new(
+        ChunkConfig::new(1..=10)
+            .with_sizer(SmallAsAWhole(text.len()))
+            .with_trim(false),
+    );
+
+    assert_eq!(splitter.chunks(&text).collect::<Vec<_>>(), [text.as_str()]);
+}

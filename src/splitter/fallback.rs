@@ -40,6 +40,8 @@ pub trait SentenceSegmenter: Send + Sync {
     /// the probe drops a prefix that cannot change a Unicode sentence break.
     ///
     /// The root ICU segmenter has that property, so the probe reuses the end.
+    /// It also accepts an end inside the window without a confirm when a letter
+    /// follows the end.
     /// A replaced segmenter may not. A quote or a list marker later in the
     /// suffix can move the end, so the probe does not reuse the end of a
     /// window. It confirms a sentence end with the boundaries of the rest of
@@ -367,7 +369,11 @@ impl WordProbe {
             self.range.start = offset;
             return Some((&text[self.range.clone()], false));
         }
-        if window < suffix.len() {
+        // A word ends before a space, so a space inside the window means that the
+        // iterator stops there too. This avoids segmenting the word twice.
+        if window < suffix.len()
+            && memchr::memchr(b' ', &suffix.as_bytes()[..window]).is_none_or(|at| at == 0)
+        {
             if let Some((word, true)) = FallbackLevel::Word.first_section_within(suffix, window) {
                 return Some((word, true));
             }
@@ -479,12 +485,39 @@ impl FallbackLevel {
         match self.sections_with(&text[..end], sentences).next() {
             // A boundary near the cut may disappear with more context.
             Some((_, section)) if section.len() >= end / 2 => Some((section, true)),
+            // The boundary is final, so do not segment the section again. The
+            // rule is Unicode's: a replaced segmenter always confirms.
+            Some((_, section))
+                if (self != Self::Sentence || sentences.keeps_cached_end())
+                    && self.boundary_is_final(&text[section.len()..end]) =>
+            {
+                Some((section, false))
+            }
             // A boundary well before the cut may move once the rest of the
             // suffix is visible. Confirm it there. The root ICU segmenter
             // stops at the first boundary; a replaced segmenter reads it from
             // the boundaries of a suffix it segmented once.
             Some((_, section)) if section.len() < end => confirm().map(|section| (section, false)),
             _ => Some((&text[..end], true)),
+        }
+    }
+
+    /// Whether a boundary directly before `rest` stays when more text follows.
+    /// `false` means that it must be confirmed.
+    fn boundary_is_final(self, rest: &str) -> bool {
+        match self {
+            // The rules look at the next character only.
+            Self::Char | Self::GraphemeCluster => !rest.is_empty(),
+            Self::Word => false,
+            // Only rule SB8 of UAX #29 looks further: it skips everything up to
+            // the next letter, paragraph separator or terminator. A letter
+            // directly after the boundary leaves it nothing to skip.
+            Self::Sentence => rest.chars().next().is_some_and(|next| {
+                matches!(
+                    CodePointMapData::<SentenceBreak>::new().get(next),
+                    SentenceBreak::Upper | SentenceBreak::Lower | SentenceBreak::OLetter
+                )
+            }),
         }
     }
 
@@ -890,6 +923,36 @@ mod tests {
                     assert!(expected.starts_with(section), "{level:?} {window} {text:?}");
                     if !truncated {
                         assert_eq!(section, expected, "{level:?} {window} {text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_final_section_matches_the_whole_text_for_every_short_combination() {
+        // One character or more for each sentence break rule that looks ahead or back.
+        let parts = [
+            "a", "A", "1", ".", "!", " ", "\"", ",", "&", "\n", "\u{301}", "あ",
+        ];
+        for first in parts {
+            for second in parts {
+                for third in parts {
+                    for last in parts {
+                        // Padding puts the boundary well before the cut. `last`
+                        // is outside the window and can remove the boundary.
+                        for padding in ["&&&&&&&&", "bbbbbbbb", "BBBBBBBB"] {
+                            let start = [first, second, third, padding].concat();
+                            let text = [&start, last].concat();
+                            for level in FallbackLevel::iter() {
+                                let (section, truncated) =
+                                    level.first_section_within(&text, start.len()).unwrap();
+                                if !truncated {
+                                    let (_, expected) = level.sections(&text).next().unwrap();
+                                    assert_eq!(section, expected, "{level:?} {text:?}");
+                                }
+                            }
+                        }
                     }
                 }
             }
